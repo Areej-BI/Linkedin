@@ -1,17 +1,22 @@
 name: LinkedIn Auto Post
 
-on:
-  schedule:
+#on:
+ # schedule:
     # ─────────────────────────────────────────────────────────────
     #  Times are UTC. Pakistan (PKT) = UTC+5.
     #  day-of-week: 0=Sun 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri 6=Sat
     #  Posts on Wednesday & Friday at 3:30 PM PKT (10:30 UTC).
-    # ─────────────────────────────────────────────────────────────
-    - cron: "30 10 * * 3"   # Wed 10:30 UTC = 3:30 PM PKT
-    - cron: "30 10 * * 5"   # Fri 10:30 UTC = 3:30 PM PKT
-    - cron: "37 22 * * 0" # Mon 3:37 AM PKT
-  workflow_dispatch:       # run it by hand from the Actions tab
+   #- cron: "30 10 * * 5"   # Fri 10:30 UTC = 3:30 PM PKT
+   #rkflow_dispatch:       # run it by hand from the Actions tab
 
+on:
+  schedule:
+    - cron: "30 10 * * 3"
+    - cron: "30 10 * * 5"
+    - cron: "37 22 * * 0"
+  repository_dispatch:
+    types: [run-post]
+  workflow_dispatch:
 # Give the workflow permission to write back to the repo
 # (needed to save last_topic.txt so we don't repeat topics)
 permissions:
