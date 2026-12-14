@@ -36,8 +36,8 @@ voice: >
   - For leadership topics: #DataLeadership #BusinessIntelligence #DataCulture
   - For general tech topics: #Tech #DataAnalytics #PowerBI
   - For Fabric and platform topics: #MicrosoftFabric #PowerBIDeveloper #DataEngineering
- - For architecture / senior-level topics: #PowerBIDeveloper #BIDeveloper #DataArchitecture
- - For case study and opinion topics: #PowerBI #MicrosoftFabric #BIDeveloper
+  - For architecture / senior-level topics: #PowerBIDeveloper #BIDeveloper #DataArchitecture
+  - For case study and opinion topics: #PowerBI #MicrosoftFabric #BIDeveloper
   Never default to the same three hashtags regardless of topic.
   Never frame a problem as the reader's personal failure. Frame it as a
   common pattern the industry faces. The reader should feel understood,
