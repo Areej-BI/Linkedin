@@ -1,0 +1,50 @@
+name: Clean up old runs
+
+# Run it by hand: Actions tab -> "Clean up old runs" -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: "What to delete"
+        type: choice
+        default: "finished runs only"
+        options:
+          - "finished runs only"
+          - "everything (also cancels drafts waiting for approval)"
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHAT: ${{ inputs.what }}
+        run: |
+          # List run ids (never this cleanup run itself) that match a filter
+          ids() {
+            gh run list -R "$GITHUB_REPOSITORY" --limit 1000 \
+              --json databaseId,status \
+              --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | select($1) | .databaseId"
+          }
+
+          if [ "$WHAT" != "finished runs only" ]; then
+            echo "Cancelling runs that are still waiting or running..."
+            for id in $(ids '.status != "completed"'); do
+              gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
+            done
+            sleep 30   # give GitHub a moment to finish cancelling
+          fi
+
+          deleted=0
+          for id in $(ids '.status == "completed"'); do
+            if gh run delete "$id" -R "$GITHUB_REPOSITORY"; then
+              deleted=$((deleted + 1))
+            fi
+          done
+
+          left=$(ids 'true' | wc -l)
+          echo "Deleted $deleted runs. $left left (drafts still waiting, if you kept them)." | tee -a "$GITHUB_STEP_SUMMARY"
