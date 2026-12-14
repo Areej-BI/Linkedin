@@ -401,6 +401,33 @@ def generate_ai_image(prompt):
         return None
 
 
+OWN_IMAGES_DIR = "images"
+OWN_IMAGE_MARK = "| image:"
+
+
+def split_own_image(topic):
+    """'[case] Some topic | image: lakehouse.png' -> ('[case] Some topic', 'lakehouse.png')."""
+    pos = topic.lower().find(OWN_IMAGE_MARK)
+    if pos == -1:
+        return topic, None
+    name = topic[pos + len(OWN_IMAGE_MARK):].strip()
+    return topic[:pos].strip(), (name or None)
+
+
+def load_own_image(name):
+    """Read a picture you uploaded to the images/ folder. None if missing."""
+    if not name:
+        return None
+    path = os.path.join(OWN_IMAGES_DIR, os.path.basename(name))
+    if not os.path.isfile(path):
+        print(f"Your image '{name}' was not found in {OWN_IMAGES_DIR}/ "
+              "(check the spelling, capitals matter). Using the normal image setting.",
+              file=sys.stderr)
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def get_image(cfg, image_query):
     img_cfg = cfg.get("image") or {}
     if not img_cfg.get("enabled"):
@@ -516,8 +543,9 @@ def do_generate():
         sys.exit("No topics in topics.txt. Add at least one line.")
 
     topic = pick_topic(topics)
-    leadership = topic.lower().startswith(LEAD_TAG)
-    clean_topic = topic[len(LEAD_TAG):].strip() if leadership else topic
+    topic_text, own_image_name = split_own_image(topic)
+    leadership = topic_text.lower().startswith(LEAD_TAG)
+    clean_topic = topic_text[len(LEAD_TAG):].strip() if leadership else topic_text
     raw = gemini_text(build_prompt(cfg, clean_topic, leadership=leadership))
 
     try:
@@ -539,7 +567,13 @@ def do_generate():
         print("Post still looks like raw JSON after parsing:", post[:200], file=sys.stderr)
         sys.exit("Parsed post looks like JSON — refusing to post. Re-run the generate step.")
 
-    image_bytes = get_image(cfg, image_query)
+    # Your own picture (from images/) always wins over a stock photo.
+    image_bytes = load_own_image(own_image_name)
+    if image_bytes:
+        image_label = f"your image ({own_image_name})"
+    else:
+        image_bytes = get_image(cfg, image_query)
+        image_label = f"stock photo ({image_query})" if image_bytes else ""
 
     os.makedirs(DRAFT_DIR, exist_ok=True)
     with open(POST_FILE, "w", encoding="utf-8") as f:
@@ -555,7 +589,7 @@ def do_generate():
     print("--- Draft ---")
     print(post)
     print(f"--- Topic ({kind}): {clean_topic}")
-    print(f"--- Image: {(image_query if image_bytes else 'none (text-only)')}")
+    print(f"--- Image: {image_label or 'none (text-only)'}")
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
@@ -563,7 +597,7 @@ def do_generate():
             s.write("## Your draft LinkedIn post\n\n")
             s.write(f"**Topic picked ({kind}):** {clean_topic}\n\n")
             s.write("> " + post.replace("\n", "\n> ") + "\n\n")
-            s.write(f"**Image:** {('yes — ' + image_query) if image_bytes else 'no (text-only)'}\n\n")
+            s.write(f"**Image:** {('yes, ' + image_label) if image_bytes else 'no (text-only)'}\n\n")
             s.write("**Approve the next step to publish, or Reject to skip.**\n")
 
 
