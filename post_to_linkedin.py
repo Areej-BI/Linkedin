@@ -53,6 +53,7 @@ LEAD_TAG = "[lead]"
 # Post shapes for DATA posts (rotated so the feed never feels templated).
 # All are observational / insight-based, never fabricated personal stories.
 FORMATS = [
+    "a specific senior-level judgment call, explained with the trade-off (not just the answer)",
     "a clear, specific insight explained simply, with a general example (a company, a team, a BI developer)",
     "a hopeful take on how a shift in the field is creating opportunity, grounded in specifics",
     "a myth-busting post: name a common belief, then calmly explain why the reality is more encouraging",
