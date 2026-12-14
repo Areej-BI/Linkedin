@@ -165,11 +165,11 @@ def pick_topic(topics):
 
 # ==================== AI text generation ====================
 
-def gemini_text(prompt, retries=4, backoff=15):
+def gemini_text(prompt, retries=4, backoff=15, temperature=1.05):
     """Generate text. Retries transient errors, falls back across models,
     and only gives up when every model has failed."""
     payload = {"contents": [{"parts": [{"text": prompt}]}],
-               "generationConfig": {"temperature": 1.05}}
+               "generationConfig": {"temperature": temperature}}
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
     retryable = (429, 500, 502, 503, 504)
     last_err = None
@@ -454,22 +454,297 @@ def load_own_image(name):
         return f.read()
 
 
-def get_image(cfg, image_query):
+# ==================== diagram images ====================
+# Draws a simple graphic (comparison / flow / list) from the post's own words.
+# Gemini picks the layout and writes short labels; Pillow draws the picture,
+# so the text in the image is always spelled exactly right.
+
+DIAGRAM_PROMPT = """Turn the LinkedIn post below into ONE simple diagram for a square image.
+
+Pick the layout that matches how the post is built:
+- "comparison": the post contrasts two approaches, options or mindsets.
+- "flow": the post walks through steps or a process in order.
+- "list": the post gives several separate tips, checks or points.
+
+Rules:
+- Use only ideas that are in the post. Do not add new claims or numbers.
+- Short, plain labels a reader can scan in 3 seconds. No full sentences in labels.
+- No hashtags, no emoji, no em dashes, no quotation marks.
+- title: under 8 words. takeaway: one line under 14 words.
+- comparison: "left" and "right" each have a heading under 4 words and 2 to 4 points, each point under 9 words.
+- flow: 3 to 5 steps. label under 5 words, detail under 12 words.
+- list: 3 to 5 items, each under 12 words.
+
+Return ONLY valid JSON, no markdown fences, in one of these shapes:
+{"type": "comparison", "title": "...", "left": {"heading": "...", "points": ["..."]}, "right": {"heading": "...", "points": ["..."]}, "takeaway": "..."}
+{"type": "flow", "title": "...", "steps": [{"label": "...", "detail": "..."}], "takeaway": "..."}
+{"type": "list", "title": "...", "items": ["..."], "takeaway": "..."}
+
+The post:
+"""
+
+DIAGRAM_SIZE = 1200   # square image in pixels (fills the most space in the mobile feed)
+DIAGRAM_COLORS = {
+    "bg": (246, 247, 249), "card": (255, 255, 255), "border": (222, 227, 235),
+    "text": (28, 37, 48), "muted": (88, 100, 115), "tint": (232, 240, 254),
+    "accent": (37, 99, 235), "accent2": (13, 148, 136),
+}
+_FONT_DIRS = ["fonts", "/usr/share/fonts/truetype/liberation",
+              "/usr/share/fonts/truetype/liberation2", "/usr/share/fonts/truetype/dejavu"]
+_FONT_FILES = {False: ["LiberationSans-Regular.ttf", "DejaVuSans.ttf"],
+               True: ["LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf"]}
+_font_cache = {}
+
+
+def _font(size, bold=False):
+    from PIL import ImageFont
+    key = (size, bold)
+    if key not in _font_cache:
+        font = None
+        for d in _FONT_DIRS:
+            for name in _FONT_FILES[bold]:
+                if os.path.isfile(os.path.join(d, name)):
+                    font = ImageFont.truetype(os.path.join(d, name), size)
+                    break
+            if font:
+                break
+        if font is None:  # no system fonts: Pillow's built-in font
+            font = ImageFont.load_default(size=size)
+        _font_cache[key] = font
+    return _font_cache[key]
+
+
+def _clean(text, max_words):
+    t = str(text or "").replace("—", ", ").replace("–", "-").replace("#", "")
+    t = " ".join(t.split()).strip(" -•*\"'")
+    words = t.split()
+    return " ".join(words[:max_words])
+
+
+def _normalize_spec(d):
+    """Check the AI's layout and trim anything too long. None if unusable."""
+    if not isinstance(d, dict):
+        return None
+    kind = str(d.get("type", "")).lower()
+    if kind not in ("comparison", "flow", "list"):
+        kind = ("comparison" if d.get("left") else "flow" if d.get("steps")
+                else "list" if d.get("items") else "")
+    title = _clean(d.get("title"), 12)
+    if not kind or not title:
+        return None
+    spec = {"type": kind, "title": title, "takeaway": _clean(d.get("takeaway"), 20)}
+    if kind == "comparison":
+        sides = []
+        for k in ("left", "right"):
+            s = d.get(k) or {}
+            pts = [_clean(p, 14) for p in (s.get("points") or [])][:5]
+            pts = [p for p in pts if p]
+            if not _clean(s.get("heading"), 6) or not pts:
+                return None
+            sides.append({"heading": _clean(s.get("heading"), 6), "points": pts})
+        spec["left"], spec["right"] = sides
+    elif kind == "flow":
+        steps = []
+        for s in (d.get("steps") or [])[:6]:
+            if isinstance(s, str):
+                s = {"label": s}
+            label = _clean(s.get("label"), 8)
+            if label:
+                steps.append({"label": label, "detail": _clean(s.get("detail"), 18)})
+        if len(steps) < 2:
+            return None
+        spec["steps"] = steps
+    else:
+        items = [_clean(i, 18) for i in (d.get("items") or [])][:6]
+        items = [i for i in items if i]
+        if len(items) < 2:
+            return None
+        spec["items"] = items
+    return spec
+
+
+def _wrap(text, font, max_w):
+    lines, cur = [], ""
+    for w in str(text).split():
+        trial = f"{cur} {w}".strip()
+        if not cur or font.getlength(trial) <= max_w:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    return lines + ([cur] if cur else [])
+
+
+def _layout(draw, spec, base, S, y0, dry):
+    """Draws (or, if dry, only measures) the diagram. Returns total height."""
+    C, W = DIAGRAM_COLORS, DIAGRAM_SIZE * S
+    M, pad, gap = 72 * S, 26 * S, 40 * S
+    x0, inner = M, W - 2 * M
+    lh = lambda f: int(f.size * 1.32)
+
+    def text_lines(lines, font, x, y, color):
+        for i, ln in enumerate(lines):
+            if not dry:
+                draw.text((x, y + i * lh(font)), ln, font=font, fill=color)
+        return len(lines) * lh(font)
+
+    f_title = _font(int(base * 1.7) * S, True)
+    f_head = _font(int(base * 1.0) * S, True)
+    f_body = _font(int(base * 0.92) * S)
+    f_small = _font(int(base * 0.82) * S)
+    f_take = _font(int(base * 0.92) * S, True)
+    y = y0
+
+    # Title + accent underline
+    y += text_lines(_wrap(spec["title"], f_title, inner), f_title, x0, y, C["text"])
+    y += 14 * S
+    if not dry:
+        draw.rounded_rectangle([x0, y, x0 + 70 * S, y + 7 * S], 4 * S, fill=C["accent"])
+    y += 7 * S + gap
+
+    if spec["type"] == "comparison":
+        col_gap = 44 * S
+        col_w = (inner - col_gap) // 2
+        sides = [(spec["left"], C["accent"]), (spec["right"], C["accent2"])]
+        heads = [_wrap(s["heading"], f_head, col_w - 2 * pad) for s, _ in sides]
+        head_h = max(len(h) for h in heads) * lh(f_head) + 2 * pad
+        bodies = []
+        for s, _ in sides:
+            pts = [_wrap(p, f_body, col_w - 2 * pad - 26 * S) for p in s["points"]]
+            bodies.append(pts)
+        body_h = max(sum(len(p) * lh(f_body) for p in pts) + (len(pts) - 1) * 18 * S
+                     for pts in bodies)
+        card_h = head_h + pad + body_h + pad + 6 * S
+        for i, ((s, color), hl, pts) in enumerate(zip(sides, heads, bodies)):
+            cx = x0 + i * (col_w + col_gap)
+            if not dry:
+                draw.rounded_rectangle([cx, y, cx + col_w, y + card_h], 22 * S,
+                                       fill=C["card"], outline=C["border"], width=2 * S)
+                draw.rounded_rectangle([cx, y, cx + col_w, y + head_h], 22 * S, fill=color)
+                draw.rectangle([cx, y + head_h - 22 * S, cx + col_w, y + head_h], fill=color)
+            text_lines(hl, f_head, cx + pad, y + pad, (255, 255, 255))
+            py = y + head_h + pad
+            for p in pts:
+                if not dry:
+                    r, cy = 6 * S, py + lh(f_body) // 2
+                    draw.ellipse([cx + pad, cy - r, cx + pad + 2 * r, cy + r], fill=color)
+                py += text_lines(p, f_body, cx + pad + 26 * S, py, C["text"]) + 18 * S
+        if not dry:  # "vs" badge between the two cards
+            r, bx, by = 30 * S, x0 + col_w + col_gap // 2, y + head_h // 2
+            draw.ellipse([bx - r, by - r, bx + r, by + r], fill=C["card"],
+                         outline=C["border"], width=2 * S)
+            draw.text((bx, by), "vs", font=f_head, fill=C["muted"], anchor="mm")
+        y += card_h
+
+    else:  # flow (numbered steps with arrows) or list (numbered items)
+        is_flow = spec["type"] == "flow"
+        rows = spec["steps"] if is_flow else [{"label": i, "detail": ""} for i in spec["items"]]
+        dot = int(base * 1.55) * S
+        tx_w = inner - 2 * pad - dot - 22 * S
+        f_label = f_head if is_flow else f_body
+        f_num = _font(int(base * 0.9) * S, True)
+        for n, row in enumerate(rows, 1):
+            label = _wrap(row["label"], f_label, tx_w)
+            detail = _wrap(row["detail"], f_small, tx_w) if row["detail"] else []
+            text_h = len(label) * lh(f_label) + (6 * S + len(detail) * lh(f_small) if detail else 0)
+            card_h = max(dot, text_h) + 2 * pad
+            if not dry:
+                draw.rounded_rectangle([x0, y, x0 + inner, y + card_h], 20 * S,
+                                       fill=C["card"], outline=C["border"], width=2 * S)
+                cy = y + card_h // 2
+                draw.ellipse([x0 + pad, cy - dot // 2, x0 + pad + dot, cy + dot // 2],
+                             fill=C["accent"])
+                draw.text((x0 + pad + dot // 2, cy), str(n), font=f_num,
+                          fill=(255, 255, 255), anchor="mm")
+            tx, ty = x0 + pad + dot + 22 * S, y + (card_h - text_h) // 2
+            ty += text_lines(label, f_label, tx, ty, C["text"])
+            if detail:
+                text_lines(detail, f_small, tx, ty + 6 * S, C["muted"])
+            y += card_h
+            if n < len(rows):
+                if is_flow:
+                    if not dry:  # small down arrow between steps
+                        ax, a = x0 + pad + dot // 2, 10 * S
+                        draw.polygon([(ax - a, y + 12 * S), (ax + a, y + 12 * S),
+                                      (ax, y + 12 * S + a + 4 * S)], fill=C["accent"])
+                    y += 40 * S
+                else:
+                    y += 16 * S
+
+    if spec["takeaway"]:
+        y += gap
+        lines = _wrap(spec["takeaway"], f_take, inner - 2 * pad - 10 * S)
+        box_h = len(lines) * lh(f_take) + 2 * pad
+        if not dry:
+            draw.rounded_rectangle([x0, y, x0 + inner, y + box_h], 16 * S, fill=C["tint"])
+            draw.rectangle([x0, y, x0 + 10 * S, y + box_h], fill=C["accent"])
+        text_lines(lines, f_take, x0 + 10 * S + pad, y + pad, C["text"])
+        y += box_h
+    return y - y0
+
+
+def render_diagram(spec, footer=""):
+    """Turn a checked layout into PNG bytes. Shrinks the text until it fits."""
+    import io
+    from PIL import Image, ImageDraw
+    S = 2  # draw at double size, then shrink, for smooth edges
+    W = DIAGRAM_SIZE * S
+    M = 72 * S
+    foot_h = 46 * S if footer else 0
+    avail = W - 2 * M - foot_h
+    img = Image.new("RGB", (W, W), DIAGRAM_COLORS["bg"])
+    draw = ImageDraw.Draw(img)
+    base = 44  # start big (easy to read on a phone), shrink only if it doesn't fit
+    while base > 18 and _layout(draw, spec, base, S, 0, dry=True) > avail:
+        base -= 2
+    total = _layout(draw, spec, base, S, 0, dry=True)
+    _layout(draw, spec, base, S, M + max(0, (avail - total) * 45 // 100), dry=False)
+    if footer:
+        draw.text((W - M, W - M // 2 - 6 * S), footer, font=_font(20 * S),
+                  fill=DIAGRAM_COLORS["muted"], anchor="rs")
+    img = img.resize((DIAGRAM_SIZE, DIAGRAM_SIZE), Image.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+def make_diagram_image(post, img_cfg):
+    """Ask Gemini to sketch the post as a diagram, then draw it. (bytes, label)."""
+    try:
+        raw = gemini_text(DIAGRAM_PROMPT + post, temperature=0.4)
+        spec = _normalize_spec(parse_json_loose(raw))
+        if not spec:
+            print("Diagram skipped: the AI's layout was not usable.", file=sys.stderr)
+            return None, ""
+        png = render_diagram(spec, footer=str(img_cfg.get("footer") or "").strip())
+        return png, f"diagram ({spec['type']}): {spec['title']}"
+    except Exception as e:
+        print("Diagram skipped:", e, file=sys.stderr)
+        return None, ""
+
+
+def get_image(cfg, image_query, post=""):
+    """Returns (image bytes or None, short description for the summary)."""
     img_cfg = cfg.get("image") or {}
     if not img_cfg.get("enabled"):
-        return None
+        return None, ""
     if random.random() > float(img_cfg.get("probability", 0.0)):
-        return None
+        print("No image this time (the probability setting skipped it).", file=sys.stderr)
+        return None, ""
     source = str(img_cfg.get("source", "pexels")).lower()
+    if source == "diagram":
+        return make_diagram_image(post, img_cfg)
     if source == "ai":
-        return generate_ai_image(image_query)
+        img = generate_ai_image(image_query)
     # Stock photo: Pexels if you have that key, otherwise Pixabay.
-    if PEXELS_API_KEY and source != "pixabay":
-        return fetch_pexels_image(image_query)
-    if PIXABAY_API_KEY:
-        return fetch_pixabay_image(image_query)
-    print("No PEXELS_API_KEY or PIXABAY_API_KEY set — text-only post.", file=sys.stderr)
-    return None
+    elif PEXELS_API_KEY and source != "pixabay":
+        img = fetch_pexels_image(image_query)
+    elif PIXABAY_API_KEY:
+        img = fetch_pixabay_image(image_query)
+    else:
+        print("No PEXELS_API_KEY or PIXABAY_API_KEY set — text-only post.", file=sys.stderr)
+        img = None
+    return img, (f"stock photo ({image_query})" if img else "")
 
 
 # ==================== LinkedIn ====================
@@ -606,8 +881,7 @@ def do_generate():
     if image_bytes:
         image_label = f"your image ({own_image_name})"
     else:
-        image_bytes = get_image(cfg, image_query)
-        image_label = f"stock photo ({image_query})" if image_bytes else ""
+        image_bytes, image_label = get_image(cfg, image_query, post)
 
     os.makedirs(DRAFT_DIR, exist_ok=True)
     with open(POST_FILE, "w", encoding="utf-8") as f:
@@ -615,8 +889,13 @@ def do_generate():
     with open(META_FILE, "w", encoding="utf-8") as f:
         json.dump({"has_image": bool(image_bytes), "image_query": image_query,
                    "topic": clean_topic, "leadership": leadership}, f)
+    preview_name = ""
     if image_bytes:
         with open(IMAGE_FILE, "wb") as f:
+            f.write(image_bytes)
+        # Same picture with a normal file ending, so you can open it to check.
+        preview_name = "preview.png" if image_bytes[:4] == b"\x89PNG" else "preview.jpg"
+        with open(os.path.join(DRAFT_DIR, preview_name), "wb") as f:
             f.write(image_bytes)
 
     kind = "leadership (soft tone)" if leadership else "data"
@@ -632,6 +911,9 @@ def do_generate():
             s.write(f"**Topic picked ({kind}):** {clean_topic}\n\n")
             s.write("> " + post.replace("\n", "\n> ") + "\n\n")
             s.write(f"**Image:** {('yes, ' + image_label) if image_bytes else 'no (text-only)'}\n\n")
+            if preview_name:
+                s.write(f"To see the image: scroll to **Artifacts** at the bottom of this page, "
+                        f"download **draft**, unzip it and open **{preview_name}**.\n\n")
             s.write("**Approve the next step to publish, or Reject to skip.**\n")
 
 
