@@ -47,3 +47,21 @@
 # ---------- Leadership ----------
 [lead] Some of the best leadership is quiet...
 [lead] On strong teams, the smartest person in the room is rarely the loudest one
+
+# ---------- Experience signals (recruiter-magnet) ----------
+[case] How I'd structure a Fabric lakehouse for a small analytics team
+[case] The Power BI rollout decision I'd make differently today
+[case] One architecture call on a client dashboard that saved the project
+[case] What I keep in a semantic model and what I push down to the warehouse
+[case] A migration from Power BI Pro to Fabric capacity: what actually mattered
+[opinion] One Power BI anti-pattern that quietly ruins dashboards
+[opinion] The DAX habit that separates intermediate from senior developers
+[opinion] Why I stopped building dashboards before writing a one-page brief
+[reflection] Two years of client dashboards taught me requirements come in layers
+[reflection] The one skill nobody teaches BI developers but every client notices
+[reflection] What changed in how I build reports after working on debt recovery data
+[reflection] Power Query vs dataflows: when each earns its keep
+
+# ---------- Portfolio-style (write these manually, higher reach) ----------
+# [portfolio] Teardown: the three design choices behind a sanitised dashboard
+# [portfolio] Before and after: the matrix layout that finally got opened
