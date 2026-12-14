@@ -186,5 +186,5 @@ target_length: "90 to 160 words"
 # ---- IMAGES -----------------------------------------------
 image:
   enabled: true
-  probability: 0.4
+  probability: 1
   source: pexels
