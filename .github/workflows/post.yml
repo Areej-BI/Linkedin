@@ -13,7 +13,6 @@ on:
   schedule:
     - cron: "30 10 * * 3"
     - cron: "30 10 * * 5"
-    - cron: "35 22 * * 1"   # TEST — remove after
   repository_dispatch:
     types: [run-post]
   workflow_dispatch:
@@ -40,6 +39,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
 
       # Save last_topic.txt back to the repo so the next run avoids repeating
       - name: Save last topic
