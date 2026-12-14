@@ -1,4 +1,3 @@
-a myth-busting post: name a common belief, then calmly explain why the reality is more encouraging
 an observation about where the real value in data work is moving, stated with optimism
 a gentle observation about what effective, kind leadership tends to look like
 a simple comparison of two approaches and when each one helps, no drama
@@ -8,3 +7,4 @@ a small, specific observation about working well with a team, noticed not preach
 a simple comparison of two approaches and when each one helps, no drama
 an observation about where the real value in data work is moving, stated with optimism
 a clear, specific insight explained simply, with a general example (a company, a team, a BI developer)
+a myth-busting post: name a common belief, then calmly explain why the reality is more encouraging
