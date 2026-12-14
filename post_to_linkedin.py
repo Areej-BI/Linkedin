@@ -28,6 +28,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 LINKEDIN_ACCESS_TOKEN = os.environ.get("LINKEDIN_ACCESS_TOKEN", "")
 LINKEDIN_PERSON_URN = os.environ.get("LINKEDIN_PERSON_URN", "")
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "")
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "")
 
 # ---- Endpoints ----
 # Text models are tried IN ORDER. If one is overloaded (503) or unavailable,
@@ -40,6 +41,7 @@ LINKEDIN_IMAGES_URL = "https://api.linkedin.com/rest/images?action=initializeUpl
 LINKEDIN_USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 LINKEDIN_VERSION = "202608"
 PEXELS_URL = "https://api.pexels.com/v1/search"
+PIXABAY_URL = "https://pixabay.com/api/"
 
 # Draft storage
 DRAFT_DIR = "draft"
@@ -377,6 +379,30 @@ def fetch_pexels_image(query):
         return None
 
 
+def fetch_pixabay_image(query):
+    """Free stock photo from Pixabay (used when there is no Pexels key)."""
+    if not PIXABAY_API_KEY or not query:
+        return None
+    try:
+        r = requests.get(
+            PIXABAY_URL,
+            params={"key": PIXABAY_API_KEY, "q": query[:100], "image_type": "photo",
+                    "orientation": "horizontal", "safesearch": "true", "per_page": 20},
+            timeout=30,
+        )
+        r.raise_for_status()
+        hits = r.json().get("hits", [])
+        if not hits:
+            return None
+        hit = random.choice(hits)
+        img = requests.get(hit.get("largeImageURL") or hit.get("webformatURL"), timeout=30)
+        img.raise_for_status()
+        return img.content
+    except Exception as e:
+        print("Pixabay skipped:", e, file=sys.stderr)
+        return None
+
+
 def generate_ai_image(prompt):
     if not prompt:
         return None
@@ -435,7 +461,15 @@ def get_image(cfg, image_query):
     if random.random() > float(img_cfg.get("probability", 0.0)):
         return None
     source = str(img_cfg.get("source", "pexels")).lower()
-    return generate_ai_image(image_query) if source == "ai" else fetch_pexels_image(image_query)
+    if source == "ai":
+        return generate_ai_image(image_query)
+    # Stock photo: Pexels if you have that key, otherwise Pixabay.
+    if PEXELS_API_KEY and source != "pixabay":
+        return fetch_pexels_image(image_query)
+    if PIXABAY_API_KEY:
+        return fetch_pixabay_image(image_query)
+    print("No PEXELS_API_KEY or PIXABAY_API_KEY set — text-only post.", file=sys.stderr)
+    return None
 
 
 # ==================== LinkedIn ====================
