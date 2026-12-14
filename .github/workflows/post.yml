@@ -13,7 +13,7 @@ on:
   schedule:
     - cron: "30 10 * * 3"
     - cron: "30 10 * * 5"
-    - cron: "37 22 * * 0"
+    - cron: "35 22 * * 1"   # TEST — remove after
   repository_dispatch:
     types: [run-post]
   workflow_dispatch:
