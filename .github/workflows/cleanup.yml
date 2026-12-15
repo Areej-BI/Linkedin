@@ -7,10 +7,12 @@ on:
       what:
         description: "What to delete"
         type: choice
-        default: "finished runs only"
+        default: "Finished runs only"
         options:
-          - "finished runs only"
-          - "everything (also cancels drafts waiting for approval)"
+          - "Everything"
+          - "Finished runs only"
+          - "Error runs only"
+          - "Drafts awaiting approval"
 
 permissions:
   actions: write
@@ -24,27 +26,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WHAT: ${{ inputs.what }}
         run: |
+          # Which runs each option covers
+          case "$WHAT" in
+            "Everything")               FILTER='true' ;;
+            "Finished runs only")       FILTER='.status == "completed"' ;;
+            "Error runs only")          FILTER='.status == "completed" and (.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure")' ;;
+            "Drafts awaiting approval") FILTER='.status == "waiting"' ;;
+            *) echo "Unknown option: $WHAT"; exit 1 ;;
+          esac
+
           # List run ids (never this cleanup run itself) that match a filter
           ids() {
             gh run list -R "$GITHUB_REPOSITORY" --limit 1000 \
-              --json databaseId,status \
+              --json databaseId,status,conclusion \
               --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | select($1) | .databaseId"
           }
 
-          if [ "$WHAT" != "finished runs only" ]; then
+          targets=$(ids "$FILTER")
+          to_cancel=$(ids "($FILTER) and .status != \"completed\"")
+
+          # Runs that haven't finished must be cancelled before GitHub lets you delete them
+          if [ -n "$to_cancel" ]; then
             echo "Cancelling runs that are still waiting or running..."
-            for id in $(ids '.status != "completed"'); do
+            for id in $to_cancel; do
               gh run cancel "$id" -R "$GITHUB_REPOSITORY" || true
             done
             sleep 30   # give GitHub a moment to finish cancelling
           fi
 
           deleted=0
-          for id in $(ids '.status == "completed"'); do
+          failed=0
+          for id in $targets; do
             if gh run delete "$id" -R "$GITHUB_REPOSITORY"; then
               deleted=$((deleted + 1))
+            elif echo "$to_cancel" | grep -qx "$id" && sleep 15 \
+                 && gh run delete "$id" -R "$GITHUB_REPOSITORY"; then
+              deleted=$((deleted + 1))   # it just needed a little longer to cancel
+            else
+              failed=$((failed + 1))
             fi
           done
 
-          left=$(ids 'true' | wc -l)
-          echo "Deleted $deleted runs. $left left (drafts still waiting, if you kept them)." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Option: $WHAT. Deleted $deleted runs. Could not delete $failed." | tee -a "$GITHUB_STEP_SUMMARY"
