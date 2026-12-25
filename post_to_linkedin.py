@@ -165,27 +165,47 @@ def pick_topic(topics):
 
 # ==================== AI text generation ====================
 
-def gemini_text(prompt, retries=4, backoff=15, temperature=1.05):
+def gemini_text(prompt, retries=4, backoff=15, temperature=1.05, json_mode=False):
     """Generate text. Retries transient errors, falls back across models,
-    and only gives up when every model has failed."""
+    and only gives up when every model has failed.
+    json_mode=True asks Gemini to reply with JSON only (no prose, no fences)."""
+    gen_cfg = {"temperature": temperature}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
     payload = {"contents": [{"parts": [{"text": prompt}]}],
-               "generationConfig": {"temperature": temperature}}
+               "generationConfig": gen_cfg}
     headers = {"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"}
     retryable = (429, 500, 502, 503, 504)
     last_err = None
 
     for model in GEMINI_TEXT_MODELS:
         url = f"{GEMINI_BASE}/{model}:generateContent"
-        for attempt in range(1, retries + 1):
+        attempt = 0
+        while attempt < retries:
+            attempt += 1
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=60)
                 resp.raise_for_status()
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                cand = resp.json()["candidates"][0]
+                parts = (cand.get("content") or {}).get("parts") or []
+                # Join every text part (skip hidden "thought" parts), not just the first.
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                if not text.strip():
+                    raise ValueError(f"{model} returned no text "
+                                     f"(finishReason={cand.get('finishReason')})")
+                return text
             except requests.exceptions.HTTPError as e:
                 status = e.response.status_code if e.response is not None else None
                 last_err = e
                 if status in (401, 403):
                     raise  # bad API key — no other model will help
+                if status == 400 and "responseMimeType" in gen_cfg:
+                    # This model/API version rejected JSON mode: drop it and retry now.
+                    print(f"{model}: JSON mode not accepted — retrying without it",
+                          file=sys.stderr)
+                    gen_cfg.pop("responseMimeType")
+                    attempt -= 1
+                    continue
                 if status in retryable and attempt < retries:
                     wait = backoff * attempt
                     print(f"{model}: {status} (try {attempt}/{retries}) — retrying in {wait}s",
@@ -708,19 +728,26 @@ def render_diagram(spec, footer=""):
     return out.getvalue()
 
 
+DIAGRAM_TRIES = 2  # ask again if the AI's layout comes back broken
+
+
 def make_diagram_image(post, img_cfg):
     """Ask Gemini to sketch the post as a diagram, then draw it. (bytes, label)."""
-    try:
-        raw = gemini_text(DIAGRAM_PROMPT + post, temperature=0.4)
-        spec = _normalize_spec(parse_json_loose(raw))
-        if not spec:
-            print("Diagram skipped: the AI's layout was not usable.", file=sys.stderr)
-            return None, ""
-        png = render_diagram(spec, footer=str(img_cfg.get("footer") or "").strip())
-        return png, f"diagram ({spec['type']}): {spec['title']}"
-    except Exception as e:
-        print("Diagram skipped:", e, file=sys.stderr)
-        return None, ""
+    for attempt in range(1, DIAGRAM_TRIES + 1):
+        raw = ""
+        try:
+            raw = gemini_text(DIAGRAM_PROMPT + post, temperature=0.4, json_mode=True)
+            spec = _normalize_spec(parse_json_loose(raw))
+            if not spec:
+                raise ValueError("the AI's layout was missing required parts")
+            png = render_diagram(spec, footer=str(img_cfg.get("footer") or "").strip())
+            return png, f"diagram ({spec['type']}): {spec['title']}"
+        except Exception as e:
+            print(f"Diagram attempt {attempt}/{DIAGRAM_TRIES} failed: {e}", file=sys.stderr)
+            if raw:
+                print("  AI sent:", raw[:300].replace("\n", " "), file=sys.stderr)
+    print("Diagram skipped after all attempts — posting text-only.", file=sys.stderr)
+    return None, ""
 
 
 def get_image(cfg, image_query, post=""):
@@ -752,11 +779,18 @@ def get_image(cfg, image_query, post=""):
 def resolve_person_urn():
     if LINKEDIN_PERSON_URN:
         return LINKEDIN_PERSON_URN
+    if not LINKEDIN_ACCESS_TOKEN:
+        sys.exit("LINKEDIN_ACCESS_TOKEN is empty in this job. Check the secret exists "
+                 "(Settings > Secrets and variables > Actions).")
     r = requests.get(
         LINKEDIN_USERINFO_URL,
         headers={"Authorization": f"Bearer {LINKEDIN_ACCESS_TOKEN}"},
         timeout=30,
     )
+    if r.status_code == 401:
+        sys.exit("LinkedIn rejected the access token (401). It has most likely passed "
+                 "its 60-day limit: make a new one in the LinkedIn Token Generator and "
+                 f"update the LINKEDIN_ACCESS_TOKEN secret. LinkedIn said: {r.text[:300]}")
     r.raise_for_status()
     return f"urn:li:person:{r.json()['sub']}"
 
@@ -855,7 +889,7 @@ def do_generate():
     topic_text, own_image_name = split_own_image(topic)
     leadership = topic_text.lower().startswith(LEAD_TAG)
     clean_topic = topic_text[len(LEAD_TAG):].strip() if leadership else topic_text
-    raw = gemini_text(build_prompt(cfg, clean_topic, leadership=leadership))
+    raw = gemini_text(build_prompt(cfg, clean_topic, leadership=leadership), json_mode=True)
 
     try:
         data = parse_json_loose(raw)
